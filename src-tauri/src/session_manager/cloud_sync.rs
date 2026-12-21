@@ -1716,7 +1716,7 @@ impl SessionManager {
       Some(p) => crate::sync_bundle::validate_sync_passphrase(p)?,
       None => crate::sync_bundle::generate_lan_pin(),
     };
-    
+
     let (payload, cookie_account_count) = self
       .build_sync_bundle_payload(
         app,
