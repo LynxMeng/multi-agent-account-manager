@@ -124,7 +124,7 @@ impl SessionManager {
     "bin"
   }
 
-  pub(super) fn mime_from_cache_filename(filename: &str) -> &'static str {
+  pub(crate) fn mime_from_cache_filename(filename: &str) -> &'static str {
     let ext = filename
       .rsplit_once('.')
       .map(|(_, e)| e.to_ascii_lowercase())
@@ -721,7 +721,15 @@ impl SessionManager {
       let cache_name = format!("{}.{}", Uuid::new_v4().simple(), ext);
       let cache_path = cache_dir.join(&cache_name);
       std::fs::write(&cache_path, &bytes).map_err(|e| format!("缓存上传附件「{}」失败: {e}", att.name))?;
-      let text_preview = Self::extract_utf8_text_preview(&bytes, mime_opt, Some(&att.name), &att.name);
+      let text_preview = att
+        .extracted_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(1_500).collect::<String>())
+        .or_else(|| Self::extract_utf8_text_preview(&bytes, mime_opt, Some(&att.name), &att.name))
+        .or_else(|| crate::doc_extract::extract_attachment_text(att))
+        .map(|s| s.chars().take(1_500).collect::<String>());
       let resolved_mime = mime_opt
         .map(ToString::to_string)
         .unwrap_or_else(|| Self::mime_from_cache_filename(&cache_name).to_string());
@@ -817,6 +825,7 @@ impl SessionManager {
                   size: meta.len() as usize,
                   data_base64: String::new(),
                   local_path: Some(raw_abs.to_string()),
+                  extracted_text: None,
                 },
                 abs_path,
               ));
@@ -850,6 +859,12 @@ impl SessionManager {
           size: bytes.len(),
           data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
           local_path: Some(path.to_string_lossy().to_string()),
+          extracted_text: item
+            .text_preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("本地大文件路径："))
+            .map(ToString::to_string),
         },
         path,
       ));
@@ -980,7 +995,18 @@ impl SessionManager {
       Some(mime_type.as_str()),
       Some(safe_name.as_str()),
       &safe_name,
-    );
+    )
+    .or_else(|| {
+      let tmp_att = crate::protocol_client::DirectUploadAttachment {
+        name: safe_name.clone(),
+        mime_type: mime_type.clone(),
+        data_base64: String::new(),
+        size: bytes.len(),
+        local_path: Some(path.to_string_lossy().into_owned()),
+        extracted_text: None,
+      };
+      crate::doc_extract::extract_attachment_text(&tmp_att)
+    });
     Ok(CachedMediaPayload {
       filename: safe_name,
       mime_type,
@@ -1064,31 +1090,10 @@ impl SessionManager {
     filename: &str,
     mime_type: &str,
   ) -> Result<String, String> {
-    #[cfg(target_os = "android")]
-    {
-      platform::mobile::save_download(app, &source, filename, mime_type).await
-    }
-    #[cfg(target_os = "ios")]
-    {
-      let _ = mime_type;
-      let directory = app
-        .path()
-        .document_dir()
-        .map_err(|err| err.to_string())?
-        .join("Downloads");
-      let filename = filename.to_string();
-      let destination = tauri::async_runtime::spawn_blocking(move || {
-        Self::copy_download_file(&source, &directory, &filename)
-      })
-      .await
-      .map_err(|err| err.to_string())?
-      .map_err(|err| format!("保存文件失败: {err}"))?;
-      let name = destination.file_name().unwrap_or_default().to_string_lossy();
-      Ok(format!("叠号/Downloads/{name}"))
-    }
+    platform::mobile::save_download(app, &source, filename, mime_type).await
   }
 
-  #[cfg(any(desktop, target_os = "ios"))]
+  #[cfg(desktop)]
   pub(super) fn copy_download_file(source: &Path, directory: &Path, filename: &str) -> std::io::Result<PathBuf> {
     let mut input = std::fs::File::open(source)?;
     Self::write_download_file(directory, filename, |output| {
@@ -1096,7 +1101,7 @@ impl SessionManager {
     })
   }
 
-  #[cfg(any(desktop, target_os = "ios"))]
+  #[cfg(desktop)]
   pub(super) fn write_download_file(
     directory: &Path,
     filename: &str,
@@ -1581,22 +1586,31 @@ impl SessionManager {
         let processed = {
           let mut out = Vec::with_capacity(snap.messages.len());
           for m in snap.messages {
-            if seen_texts.get(&m.id).is_some_and(|prev| prev == &m.text) {
+            let media_urls = m
+              .media
+              .iter()
+              .map(|x| x.url.as_str())
+              .collect::<Vec<_>>()
+              .join(",");
+            let sig = format!("{}|m:{}", m.text, media_urls);
+            if seen_texts.get(&m.id).is_some_and(|prev| prev == &sig) {
               continue;
             }
-            let raw_text = m.text.clone();
-            let (clean_text, _) = mgr
+            let raw_media_empty = m.media.is_empty();
+            let (clean_text, cached_media) = mgr
               .process_reply_text_and_media(
                 m.text,
-                Vec::new(),
+                m.media,
                 &member_key.provider_id,
                 proxy_url.as_ref(),
                 &cookie_header,
               )
               .await;
-            seen_texts.insert(m.id.clone(), raw_text);
-            if !clean_text.trim().is_empty() {
-              out.push((m.id, clean_text, m.created_at_ms));
+            if raw_media_empty || !cached_media.is_empty() {
+              seen_texts.insert(m.id.clone(), sig);
+            }
+            if !clean_text.trim().is_empty() || !cached_media.is_empty() {
+              out.push((m.id, clean_text, cached_media, m.created_at_ms));
             }
           }
           out
@@ -1613,22 +1627,53 @@ impl SessionManager {
               should_stop = true;
             } else {
               let mut mutated = false;
-              for (rid, clean_text, created_ms) in processed {
+              for (rid, clean_text, cached_media, created_ms) in processed {
                 let is_init = initial_id_set.contains(&rid);
-                if is_init && !single_initial {
-                  continue;
-                }
-                if let Some(existing) = g
+                let target_idx = g
                   .messages
-                  .iter_mut()
-                  .find(|gm| gm.remote_id.as_deref() == Some(rid.as_str()) &&
-                    (gm.id == initial_msg_id || gm.reply_to_id.as_deref() == Some(initial_msg_id.as_str())))
-                {
-                  if clean_text.trim().chars().count() > existing.content.trim().chars().count() {
-                    existing.content = clean_text.clone();
+                  .iter()
+                  .position(|gm| {
+                    gm.remote_id.as_deref() == Some(rid.as_str())
+                      && (gm.id == initial_msg_id
+                        || gm.reply_to_id.as_deref() == Some(initial_msg_id.as_str()))
+                  })
+                  .or_else(|| {
+                    if is_init && !single_initial {
+                      g.messages.iter().position(|gm| gm.id == initial_msg_id)
+                    } else {
+                      None
+                    }
+                  });
+                if let Some(idx) = target_idx {
+                  let existing = &mut g.messages[idx];
+                  let trimmed_clean = clean_text.trim();
+                  let text_grew = !trimmed_clean.is_empty()
+                    && !existing.content.contains(trimmed_clean)
+                    && trimmed_clean.chars().count() > existing.content.trim().chars().count();
+                  let mut new_media_added = false;
+                  for item in cached_media {
+                    let dup = existing.media.iter().any(|em| {
+                      (!item.url.is_empty() && em.url == item.url)
+                        || em
+                          .local_path
+                          .as_ref()
+                          .zip(item.local_path.as_ref())
+                          .is_some_and(|(a, b)| a == b)
+                    });
+                    if !dup {
+                      existing.media.push(item);
+                      new_media_added = true;
+                    }
+                  }
+                  if text_grew || new_media_added {
+                    if text_grew {
+                      existing.content = clean_text.clone();
+                    }
                     mutated = true;
                     any_new_or_grown = true;
-                    updated_action_msgs.push((existing.id.clone(), clean_text));
+                    if !existing.content.trim().is_empty() {
+                      updated_action_msgs.push((existing.id.clone(), existing.content.clone()));
+                    }
                     push_events.push((
                       existing.id.clone(),
                       crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
@@ -1660,14 +1705,16 @@ impl SessionManager {
                   stage_label: None,
                   hop_depth,
                   auto_routed_channel: None,
-                  media: Vec::new(),
+                  media: cached_media,
                   pending_approval: None,
                   remote_id: Some(rid),
                   note_actions: Vec::new(),
                   reply_to_id: Some(initial_msg_id.clone()),
                   task: None,
                 };
-                updated_action_msgs.push((msg_id.clone(), clean_text));
+                if !clean_text.trim().is_empty() {
+                  updated_action_msgs.push((msg_id.clone(), clean_text));
+                }
                 push_events.push((
                   msg_id,
                   crate::self_hosted_sync::SyncEventPayload::GroupMessageUpsert {
@@ -1808,26 +1855,209 @@ impl SessionManager {
     });
   }
 
-  pub(super) fn cancel_group_cue_watcher_for_account(&self, cue_uuid: &str) {
+  pub(super) fn cancel_group_cue_watcher_for_account(&self, cue_uuid: &str) -> bool {
     if let Ok(mut map) = self.group_cue_watchers.lock() {
-      if let Some((_, tx)) = map.remove(cue_uuid) {
+      let keys_to_remove: Vec<(String, String)> = map
+        .keys()
+        .filter(|(u, _)| u == cue_uuid)
+        .cloned()
+        .collect();
+      let mut removed = false;
+      for k in keys_to_remove {
+        if let Some(tx) = map.remove(&k) {
+          let _ = tx.send(true);
+          removed = true;
+        }
+      }
+      return removed;
+    }
+    false
+  }
+
+  pub(super) fn cancel_group_cue_watchers_for_group(&self, group_id: &str) {
+    if let Ok(mut map) = self.group_cue_watchers.lock() {
+      let keys_to_remove: Vec<(String, String)> = map
+        .keys()
+        .filter(|(_, gid)| gid == group_id)
+        .cloned()
+        .collect();
+      for k in keys_to_remove {
+        if let Some(tx) = map.remove(&k) {
+          let _ = tx.send(true);
+        }
+      }
+    }
+  }
+
+  pub(super) fn cancel_group_muse_watcher(&self, muse_uuid: &str, group_id: &str) {
+    if let Ok(mut map) = self.group_muse_watchers.lock() {
+      if let Some(tx) = map.remove(&(muse_uuid.to_string(), group_id.to_string())) {
         let _ = tx.send(true);
       }
     }
   }
 
-  pub(super) fn cancel_group_cue_watchers_for_group(&self, group_id: &str) {
-    if let Ok(mut map) = self.group_cue_watchers.lock() {
-      let keys_to_remove: Vec<String> = map
-        .iter()
-        .filter_map(|(uuid, (gid, _))| if gid == group_id { Some(uuid.clone()) } else { None })
+  pub(super) fn cancel_group_muse_watchers_for_group(&self, group_id: &str) {
+    if let Ok(mut map) = self.group_muse_watchers.lock() {
+      let keys_to_remove: Vec<(String, String)> = map
+        .keys()
+        .filter(|(_, gid)| gid == group_id)
+        .cloned()
         .collect();
-      for uuid in keys_to_remove {
-        if let Some((_, tx)) = map.remove(&uuid) {
+      for k in keys_to_remove {
+        if let Some(tx) = map.remove(&k) {
           let _ = tx.send(true);
         }
       }
     }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn spawn_group_muse_followup_watcher(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    muse_uuid: String,
+    initial_msg_id: String,
+    session_id: String,
+    initial_reply_text: String,
+    initial_media_count: usize,
+    ignored_approval_id: Option<String>,
+    max_watch_secs: u64,
+    proxy_url: Option<Url>,
+    cookie_header: String,
+  ) {
+    let clean_sid = session_id.trim().to_string();
+    if clean_sid.is_empty() || cookie_header.trim().is_empty() {
+      return;
+    }
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let watcher_key = (muse_uuid.clone(), group_id.clone());
+    if let Ok(mut map) = self.group_muse_watchers.lock() {
+      if let Some(old_tx) = map.insert(watcher_key.clone(), cancel_tx.clone()) {
+        let _ = old_tx.send(true);
+      }
+    }
+
+    let mgr = Arc::clone(self);
+    let app_h = app.clone();
+    let mut ignored_approvals = std::collections::HashSet::new();
+    if let Some(aid) = ignored_approval_id
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      ignored_approvals.insert(aid.to_string());
+    }
+    tauri::async_runtime::spawn(async move {
+      let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+      let p_px = proxy_url.clone();
+      let p_ck = cookie_header.clone();
+      let p_sid = clean_sid.clone();
+      let p_text = initial_reply_text.clone();
+      let poller_handle = tauri::async_runtime::spawn(async move {
+        crate::protocol_muse::run_muse_session_followup_watcher(
+          p_px,
+          p_ck,
+          p_sid,
+          p_text,
+          initial_media_count,
+          ignored_approvals,
+          max_watch_secs,
+          cancel_rx,
+          ev_tx,
+        )
+        .await;
+      });
+
+      while let Some(ev) = ev_rx.recv().await {
+        match ev {
+          crate::protocol_muse::MuseFollowupEvent::Completed { text, media } => {
+            let (clean_text, cached_media) = mgr
+              .process_reply_text_and_media(
+                text,
+                media,
+                &ProviderId::muse(),
+                proxy_url.as_ref(),
+                &cookie_header,
+              )
+              .await;
+            if clean_text.trim().is_empty() && cached_media.is_empty() {
+              continue;
+            }
+            let mut emitted_snap: Option<ManagerSnapshot> = None;
+            let mut msg_missing = false;
+            {
+              let mut locked = mgr.inner.lock().await;
+              if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+                if let Some(existing) = g.messages.iter_mut().find(|gm| gm.id == initial_msg_id) {
+                  let mut mutated = false;
+                  if !clean_text.trim().is_empty() && clean_text.trim() != existing.content.trim() {
+                    existing.content = clean_text;
+                    mutated = true;
+                  }
+                  for new_item in cached_media {
+                    let dup = existing.media.iter().any(|em| {
+                      em.local_path
+                        .as_ref()
+                        .zip(new_item.local_path.as_ref())
+                        .is_some_and(|(a, b)| a == b)
+                        || (!em.url.is_empty() && em.url == new_item.url)
+                    });
+                    if !dup {
+                      existing.media.push(new_item);
+                      mutated = true;
+                    }
+                  }
+                  if mutated {
+                    existing.status = GroupReplyStatus::Done;
+                    existing.error = None;
+                    existing.pending_approval = None;
+                    locked.persist_or_notify(MessageWrites::All);
+                    emitted_snap = Some(Self::snapshot_from_locked(&locked));
+                  }
+                } else {
+                  msg_missing = true;
+                }
+              } else {
+                msg_missing = true;
+              }
+            }
+            if let Some(snap) = emitted_snap {
+              mgr.emit_snapshot(&app_h, &snap);
+            }
+            if msg_missing {
+              let _ = cancel_tx.send(true);
+              break;
+            }
+          }
+          crate::protocol_muse::MuseFollowupEvent::NeedsApproval { approval } => {
+            mgr
+              .update_group_message_approval_state(
+                &app_h,
+                &group_id,
+                &initial_msg_id,
+                GroupReplyStatus::WaitingApproval,
+                None,
+                Some(None),
+                Some(Some(approval)),
+                true,
+              )
+              .await;
+            break;
+          }
+        }
+      }
+
+      let _ = poller_handle.await;
+      if let Ok(mut map) = mgr.group_muse_watchers.lock() {
+        if let Some(cur_tx) = map.get(&watcher_key) {
+          if cur_tx.same_channel(&cancel_tx) {
+            map.remove(&watcher_key);
+          }
+        }
+      }
+    });
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1847,9 +2077,11 @@ impl SessionManager {
     timezone: Option<String>,
     hop_depth: u8,
   ) {
+    let stopped_listener = self.stop_cue_realtime_listener(&cue_uuid);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let watcher_key = (cue_uuid.clone(), group_id.clone());
     if let Ok(mut map) = self.group_cue_watchers.lock() {
-      if let Some((_, old_tx)) = map.insert(cue_uuid.clone(), (group_id.clone(), cancel_tx.clone())) {
+      if let Some(old_tx) = map.insert(watcher_key.clone(), cancel_tx.clone()) {
         let _ = old_tx.send(true);
       }
     }
@@ -1857,6 +2089,9 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
+      if stopped_listener {
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+      }
       let hard_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
       let mut idle_deadline =
         (tokio::time::Instant::now() + std::time::Duration::from_secs(180)).min(hard_deadline);
@@ -2073,9 +2308,9 @@ impl SessionManager {
       }
 
       if let Ok(mut map) = mgr.group_cue_watchers.lock() {
-        if let Some((_, cur_tx)) = map.get(&cue_uuid) {
+        if let Some(cur_tx) = map.get(&watcher_key) {
           if cur_tx.same_channel(&cancel_tx) {
-            map.remove(&cue_uuid);
+            map.remove(&watcher_key);
           }
         }
       }
