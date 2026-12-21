@@ -21,11 +21,13 @@ use crate::storage::{
   AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings, AuthState,
   CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
   DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupAttachment,
-  GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupReplyStatus, GroupReplyTask,
-  GroupSharedSkill, GroupTaskKind, GroupWorkflowMode,
-  MessageWrites, NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode,
+  GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupRelayTemplate,
+  GroupRelayTemplateStep, GroupReplyStatus, GroupReplyTask, GroupSharedSkill, GroupTaskCard,
+  GroupTaskCardStatus, GroupTaskKind, GroupWorkflowMode, MAX_GROUP_RELAY_HOPS, MessageWrites,
+  NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode, TaskDeliverable,
 };
-use serde::Serialize;
+#[cfg_attr(not(desktop), allow(unused_imports))]
+use serde::{Deserialize, Serialize};
 #[cfg(desktop)]
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
@@ -65,6 +67,8 @@ mod auth_providers;
 mod bridges_im;
 mod cloud_sync;
 mod direct_chat;
+#[cfg(has_local_extensions)]
+pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
 mod group_execution;
 mod media_cache;
@@ -82,9 +86,26 @@ pub struct AccountPageError {
   pub message: String,
 }
 
+#[cfg(desktop)]
+#[cfg_attr(not(has_local_extensions), allow(dead_code))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWebviewRectSpec {
+  pub provider_id: String,
+  pub uuid: String,
+  pub x: f64,
+  pub y: f64,
+  pub width: f64,
+  pub height: f64,
+  #[serde(default)]
+  pub zoom_percent: Option<u16>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
+  #[serde(default)]
+  pub state_version: u64,
   pub platform: &'static str,
   pub providers: Vec<ProviderInfo>,
   pub accounts: Vec<AccountRecord>,
@@ -113,7 +134,10 @@ pub struct ManagerSnapshot {
   pub dot_browser_waiting_uuid: Option<String>,
   #[serde(default)]
   pub dot_oauth_authorize_url: Option<String>,
+  #[serde(default)]
+  pub gemini_browser_waiting_uuid: Option<String>,
   pub official_relay_url: Option<String>,
+  pub official_server_url: Option<String>,
   #[serde(default)]
   pub protocol_capture_enabled: bool,
   #[serde(default)]
@@ -130,6 +154,10 @@ pub struct ManagerSnapshot {
   pub local_device_name: String,
   #[serde(default)]
   pub remote_hosts: Vec<crate::storage::RemoteHostPresence>,
+  #[serde(default)]
+  pub remote_control_sync_allowed: bool,
+  #[serde(default)]
+  pub cloud_account: crate::storage::CloudAccountSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +211,7 @@ struct WarmDesktopEntry {
   probe_notify: Arc<tokio::sync::Notify>,
   last_used_ms: u64,
   alive_flag: Arc<AtomicBool>,
+  suspended: Arc<AtomicBool>,
 }
 
 struct ActiveSessionSlot {
@@ -339,11 +368,82 @@ fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
 }
 
 impl InnerState {
-  fn persist(&mut self) -> Result<(), String> {
+  #[cfg(desktop)]
+  fn should_apply_webview_bounds(&self, label: &str, rect: (i32, i32, u32, u32)) -> bool {
+    let mut cache = self.desktop_layout_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let next = Some(rect);
+    if cache.get(label) == Some(&next) {
+      false
+    } else {
+      cache.insert(label.to_string(), next);
+      true
+    }
+  }
+
+  #[cfg(desktop)]
+  fn should_hide_webview(&self, label: &str) -> bool {
+    let mut cache = self.desktop_layout_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.get(label) == Some(&None) {
+      false
+    } else {
+      cache.insert(label.to_string(), None);
+      true
+    }
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn invalidate_webview_layout_cache(&self, label: &str) {
+    let mut cache = self.desktop_layout_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(label);
+    let mut zcache = self.desktop_extra_zoom_cache.lock().unwrap_or_else(|e| e.into_inner());
+    zcache.remove(label);
+  }
+
+  #[cfg(desktop)]
+  fn should_apply_extra_zoom(&self, label: &str, target_zoom: f64, base_zoom: f64) -> bool {
+    let mut cache = self.desktop_extra_zoom_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = cache.get(label).copied().unwrap_or(base_zoom);
+    if (prev - target_zoom).abs() <= 0.001 {
+      false
+    } else {
+      if (target_zoom - base_zoom).abs() <= 0.001 {
+        cache.remove(label);
+      } else {
+        cache.insert(label.to_string(), target_zoom);
+      }
+      true
+    }
+  }
+
+  #[cfg(desktop)]
+  fn take_reset_extra_zoom(&self, label: &str, base_zoom: f64) -> bool {
+    let mut cache = self.desktop_extra_zoom_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+      .remove(label)
+      .is_some_and(|prev| (prev - base_zoom).abs() > 0.001)
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn record_extra_zoom_cache(&self, label: &str, applied_zoom: f64, base_zoom: f64) {
+    let mut cache = self.desktop_extra_zoom_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if (applied_zoom - base_zoom).abs() <= 0.001 {
+      cache.remove(label);
+    } else {
+      cache.insert(label.to_string(), applied_zoom);
+    }
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn clear_extra_zoom_cache(&self) {
+    let mut cache = self.desktop_extra_zoom_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
+  }
+
+  pub(crate) fn persist(&mut self) -> Result<(), String> {
     self.storage.save(&mut self.store, MessageWrites::All)
   }
 
-  fn persist_metadata(&mut self) -> Result<(), String> {
+  pub(crate) fn persist_metadata(&mut self) -> Result<(), String> {
     self.storage.save(&mut self.store, MessageWrites::Unchanged)
   }
 
@@ -358,10 +458,10 @@ impl InnerState {
   }
 }
 
-struct InnerState {
+pub(crate) struct InnerState {
   storage: AccountStorage,
-  app_data_dir: PathBuf,
-  store: AccountsStoreFile,
+  pub(crate) app_data_dir: PathBuf,
+  pub(crate) store: AccountsStoreFile,
   conflicts: Vec<ConflictItem>,
   selected_provider_id: ProviderId,
   active_slot: Option<ActiveSessionSlot>,
@@ -374,7 +474,6 @@ struct InnerState {
   cookie_checked_at: HashMap<AccountKey, u64>,
   #[cfg(desktop)]
   in_flight_group_members: HashMap<AccountKey, usize>,
-  in_flight_protocol_muse: HashMap<AccountKey, usize>,
   recent_muse_activity_ms: HashMap<AccountKey, u64>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   group_member_context_ids: HashMap<(String, AccountKey), HashSet<String>>,
@@ -393,9 +492,10 @@ struct InnerState {
   hark_browser_waiting_uuid: Option<String>,
   dot_browser_waiting_uuid: Option<String>,
   dot_oauth_authorize_url: Option<String>,
+  gemini_browser_waiting_uuid: Option<String>,
   xiaodou_pending_clear: HashSet<AccountKey>,
   xiaodou_sms_pre_cookies: HashMap<String, Vec<platform::ImportedCookieSpec>>,
-  notice: Option<String>,
+  pub(crate) notice: Option<String>,
   modal_active: bool,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_drawer_open: bool,
@@ -411,6 +511,16 @@ struct InnerState {
   desktop_css_zoom_x: f64,
   #[cfg_attr(not(desktop), allow(dead_code))]
   desktop_css_zoom_y: f64,
+  #[cfg(desktop)]
+  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  desktop_extra_webviews: Vec<(AccountKey, f64, f64, f64, f64, Option<f64>)>,
+  #[cfg(desktop)]
+  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  desktop_extra_blocked: bool,
+  #[cfg(desktop)]
+  desktop_layout_cache: std::sync::Mutex<HashMap<String, Option<(i32, i32, u32, u32)>>>,
+  #[cfg(desktop)]
+  desktop_extra_zoom_cache: std::sync::Mutex<HashMap<String, f64>>,
   global_shortcut_active: bool,
   global_shortcut_error: Option<String>,
   active_group_id: Option<String>,
@@ -419,7 +529,7 @@ struct InnerState {
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
   self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
-  remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
+  pub(crate) remote_hosts: HashMap<String, crate::storage::RemoteHostPresence>,
   last_direct_stream_push_ms: HashMap<String, u64>,
 }
 
@@ -563,7 +673,12 @@ struct DotOAuthPending {
   cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-const MAX_PROTOCOL_AUTO_APPROVALS: usize = 6;
+struct GeminiBrowserLoginPending {
+  uuid: String,
+  cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+const MAX_PROTOCOL_AUTO_APPROVALS: usize = 24;
 
 fn merge_protocol_reply_text(base: &str, incoming: &str) -> String {
   if base.trim().is_empty() {
@@ -658,6 +773,24 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     .any(|t| contains_ascii_word_phrase(&lower, t))
 }
 
+pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
+  let clean = raw.trim();
+  if clean.is_empty() {
+    return false;
+  }
+  let low = clean.to_ascii_lowercase();
+  low.contains("deny")
+    || low.contains("reject")
+    || low.contains("cancel")
+    || low.contains("decline")
+    || low.contains("block")
+    || low.contains("refuse")
+    || clean.contains("拒绝")
+    || clean.contains("取消")
+    || clean.contains("不允许")
+    || clean.contains("不批准")
+}
+
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
@@ -665,52 +798,98 @@ fn pick_protocol_auto_approve_decision(
   if is_dangerous_protocol_approval(approval) {
     return None;
   }
-  if provider_id.is_muse() {
-    for target in [
-      "allow_once",
-      "allow",
-      "allow_session",
-      "allow_always",
-      "approve",
-      "approve_once",
-      "allow_this_time",
-      "grant",
-      "accept",
-      "confirm",
-    ] {
-      if let Some(opt) = approval
-        .options
-        .iter()
-        .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
-      {
-        return Some(opt.decision.clone());
-      }
-    }
-    if let Some(opt) = approval.options.iter().find(|o| {
-      if o.destructive {
-        return false;
-      }
-      let low = o.decision.trim().to_ascii_lowercase();
-      low.starts_with("allow") || low.starts_with("approve")
-    }) {
-      return Some(opt.decision.clone());
-    }
-    if approval.options.is_empty() {
-      return Some("allow_once".to_string());
-    }
+  if !(provider_id.is_muse() || provider_id.is_hark()) {
     return None;
   }
-  if provider_id.is_hark() {
-    for target in ["approve", "allow", "allow_once"] {
-      if let Some(opt) = approval
-        .options
-        .iter()
-        .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
-      {
-        return Some(opt.decision.clone());
-      }
+  for target in [
+    "allow_always",
+    "allow_always_scoped",
+    "always_allow",
+    "approve_always",
+    "always_approve",
+    "allow_forever",
+    "allow_permanent",
+    "permit_always",
+  ] {
+    if let Some(opt) = approval
+      .options
+      .iter()
+      .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
+    {
+      return Some(opt.decision.clone());
     }
-    return None;
+  }
+  let is_negative_text = |raw: &str| {
+    let low = raw.to_ascii_lowercase();
+    low.contains("deny")
+      || low.contains("reject")
+      || low.contains("block")
+      || low.contains("decline")
+      || low.contains("cancel")
+      || low.contains("never")
+      || raw.contains("拒绝")
+      || raw.contains("不允许")
+      || raw.contains("不批准")
+      || raw.contains("禁止")
+      || raw.contains("取消")
+  };
+  if let Some(opt) = approval.options.iter().find(|o| {
+    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
+      return false;
+    }
+    let lbl = o.label.to_ascii_lowercase();
+    o.label.contains("永久")
+      || o.label.contains("始终")
+      || o.label.contains("总是")
+      || lbl.contains("always")
+      || lbl.contains("forever")
+      || lbl.contains("permanent")
+  }) {
+    return Some(opt.decision.clone());
+  }
+  for target in [
+    "allow_session",
+    "approve_session",
+    "allow_conversation",
+    "allow_once",
+    "approve",
+    "allow",
+    "approve_once",
+    "allow_this_time",
+    "grant",
+    "accept",
+    "confirm",
+  ] {
+    if let Some(opt) = approval
+      .options
+      .iter()
+      .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
+    {
+      return Some(opt.decision.clone());
+    }
+  }
+  if let Some(opt) = approval.options.iter().find(|o| {
+    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
+      return false;
+    }
+    let dec_low = o.decision.trim().to_ascii_lowercase();
+    let lbl_low = o.label.trim().to_ascii_lowercase();
+    dec_low.starts_with("allow")
+      || dec_low.starts_with("approve")
+      || matches!(dec_low.as_str(), "yes" | "ok" | "continue" | "confirm" | "accept")
+      || o.label.contains("允许")
+      || o.label.contains("同意")
+      || o.label.contains("确认")
+      || o.label.contains("继续")
+      || o.label.contains("批准")
+      || lbl_low == "yes"
+      || lbl_low == "ok"
+      || lbl_low == "continue"
+  }) {
+    return Some(opt.decision.clone());
+  }
+  if approval.options.is_empty() && provider_id.is_muse() {
+    return Some("allow_once".to_string());
   }
   None
 }
@@ -720,7 +899,7 @@ fn pick_muse_auto_approve_decision(approval: &DirectApprovalRequest) -> Option<S
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn auto_resolve_protocol_approvals(
+pub(crate) async fn auto_resolve_protocol_approvals(
   provider_id: &ProviderId,
   proxy_url: Option<&Url>,
   cookie_header: &str,
@@ -788,15 +967,37 @@ async fn auto_resolve_protocol_approvals(
     };
 
     let next_outcome = if provider_id.is_muse() {
-      crate::protocol_muse::resolve_approval_and_resume(
+      let muse_sid = last_thread_url
+        .as_deref()
+        .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+        .or_else(|| {
+          approval
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        });
+      let pick_fn = |req: &DirectApprovalRequest| {
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), req)
+      };
+      let inline_aa = crate::protocol_muse::MuseInlineAutoApprove {
+        enabled: auto_approve_flag,
+        max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+        pick_decision: &pick_fn,
+      };
+      Box::pin(crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
         proxy_url,
         cookie_header,
+        muse_sid.as_deref(),
         &approval.approval_id,
         &decision,
         approval.message_revision,
         approval.allow_always_scope.as_deref(),
+        Some(&seen_ids),
         step_tx,
-      )
+        Some(&inline_aa),
+      ))
       .await
     } else {
       let cid = approval
@@ -811,13 +1012,14 @@ async fn auto_resolve_protocol_approvals(
         })
         .unwrap_or_default();
       let did = approval.dispatch_id.as_deref().unwrap_or("");
-      crate::protocol_hark::resolve_approval_and_resume(
+      crate::protocol_hark::resolve_approval_and_resume_with_ignored(
         proxy_url,
         cookie_header,
         &cid,
         did,
         &approval.approval_id,
         &decision,
+        Some(&seen_ids),
         step_tx,
       )
       .await
@@ -836,15 +1038,6 @@ async fn auto_resolve_protocol_approvals(
         reply.thread_url = last_thread_url;
       }
       crate::protocol_client::ProtocolOutcome::Ok(reply)
-    }
-    crate::protocol_client::ProtocolOutcome::FallbackWebView(_)
-      if rounds > 0 && !base_text.trim().is_empty() =>
-    {
-      crate::protocol_client::ProtocolOutcome::Ok(crate::protocol_client::ProtocolReply {
-        text: base_text,
-        media: Vec::new(),
-        thread_url: last_thread_url,
-      })
     }
     other => other,
   }
@@ -888,10 +1081,12 @@ struct RemoteToolExecResult {
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
+  #[cfg(desktop)]
+  visible_extra_view_ids: Arc<std::sync::Mutex<HashSet<u64>>>,
   view_counter: AtomicU64,
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
-  auto_approve: AtomicBool,
+  pub(crate) auto_approve: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
@@ -903,6 +1098,7 @@ pub struct SessionManager {
   last_pushed_mutation_version: AtomicU64,
   auth_sync_push_seq: AtomicU64,
   last_resume_pull_ms: AtomicU64,
+  last_events_resume_pull_ms: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
@@ -914,17 +1110,19 @@ pub struct SessionManager {
   group_worker_semaphore: Arc<tokio::sync::Semaphore>,
   #[cfg(windows)]
   windows_cookie_read_semaphore: Arc<tokio::sync::Semaphore>,
-  #[cfg(windows)]
+  protocol_cookie_read_lock: tokio::sync::Mutex<()>,
   windows_protocol_cookie_cache: std::sync::Mutex<HashMap<AccountKey, (String, u64)>>,
   #[cfg(any(desktop, target_os = "android"))]
   cue_login_state: std::sync::Mutex<PendingCueLoginState>,
   hark_login_state: std::sync::Mutex<PendingHarkLoginState>,
   dot_oauth_pending: std::sync::Mutex<Option<DotOAuthPending>>,
+  gemini_browser_pending: std::sync::Mutex<Option<GeminiBrowserLoginPending>>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
-  cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-  group_cue_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
+  pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+  group_cue_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
+  group_muse_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
@@ -935,14 +1133,57 @@ pub struct SessionManager {
   #[cfg(desktop)]
   local_mcp: Arc<crate::mcp_bridge::LocalMcpServerRuntime>,
   #[cfg(desktop)]
-  im_channels: Arc<crate::im_channel::ImChannelRuntime>,
+  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  pub(crate) im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
-  inner: Mutex<InnerState>,
+  group_stop_versions: std::sync::Mutex<HashMap<String, u64>>,
+  in_flight_protocol_muse: std::sync::Mutex<HashMap<AccountKey, usize>>,
+  pub(crate) inner: Mutex<InnerState>,
+}
+
+struct MuseInFlightGuard<'a> {
+  map: &'a std::sync::Mutex<HashMap<AccountKey, usize>>,
+  key: AccountKey,
+}
+
+impl<'a> MuseInFlightGuard<'a> {
+  fn enter(map: &'a std::sync::Mutex<HashMap<AccountKey, usize>>, key: AccountKey) -> Self {
+    if let Ok(mut guard) = map.lock() {
+      *guard.entry(key.clone()).or_insert(0) += 1;
+    }
+    Self { map, key }
+  }
+}
+
+impl Drop for MuseInFlightGuard<'_> {
+  fn drop(&mut self) {
+    if let Ok(mut guard) = self.map.lock() {
+      if let Some(cnt) = guard.get_mut(&self.key) {
+        *cnt = cnt.saturating_sub(1);
+        if *cnt == 0 {
+          guard.remove(&self.key);
+        }
+      }
+    }
+  }
 }
 
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
+    crate::observability::init(app_data_dir.clone());
     let mut loaded = load_or_migrate_store(&app_data_dir.join("accounts.json"));
+    crate::observability::set_telemetry_enabled(loaded.store.settings.telemetry_enabled);
+    crate::observability::log_event(
+      "INFO",
+      "app",
+      &format!(
+        "startup version={} platform={} arch={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+      ),
+    );
+    crate::observability::record_feature("app.launch");
     let mut startup_store_dirty = false;
     let prev_device_id = loaded.store.settings.webdav.sync_device_id.clone();
     let _local_device_id = loaded.store.settings.webdav.ensure_device_id();
@@ -960,13 +1201,40 @@ impl SessionManager {
         }
       }
     }
+    crate::providers::sync_custom_providers(&loaded.store.custom_providers);
+    for acc in &mut loaded.store.accounts {
+      if acc.provider_id.is_dot() && !acc.lightweight_chat {
+        acc.lightweight_chat = true;
+        startup_store_dirty = true;
+      }
+      if acc.provider_id.is_custom() {
+        let needs_fix = acc.auth_state != AuthState::Authenticated
+          || acc.cookie_expires_at_ms.is_some()
+          || acc.cookie_session_only
+          || (acc.auto_alias && acc.alias == "待登录账号");
+        if needs_fix {
+          acc.auth_state = AuthState::Authenticated;
+          acc.cookie_expires_at_ms = None;
+          acc.cookie_session_only = false;
+          if acc.auto_alias && acc.alias == "待登录账号" {
+            acc.alias = resolve_provider(&acc.provider_id)
+              .map(|s| s.info.short_name)
+              .filter(|s| !s.trim().is_empty())
+              .unwrap_or_else(|| "自定义账号".to_string());
+            acc.auto_alias = false;
+          }
+          startup_store_dirty = true;
+        }
+      }
+    }
     if startup_store_dirty && loaded.storage.error().is_none() {
       if let Err(error) = loaded.storage.save(&mut loaded.store, MessageWrites::Unchanged) {
         loaded.startup_notice = Some(error);
       }
     }
-    crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
+    #[cfg(desktop)]
+    crate::platform::set_prevent_sleep(loaded.store.settings.prevent_sleep);
     let initial_auto_approve = loaded.store.settings.auto_approve;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
@@ -993,6 +1261,8 @@ impl SessionManager {
     Self {
       current_seq: Arc::new(AtomicU64::new(1)),
       active_view_id: Arc::new(AtomicU64::new(0)),
+      #[cfg(desktop)]
+      visible_extra_view_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
@@ -1008,6 +1278,7 @@ impl SessionManager {
       last_pushed_mutation_version: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
+      last_events_resume_pull_ms: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
@@ -1019,16 +1290,18 @@ impl SessionManager {
       group_worker_semaphore: Arc::new(tokio::sync::Semaphore::new(GROUP_MAX_CONCURRENT_WORKERS)),
       #[cfg(windows)]
       windows_cookie_read_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
-      #[cfg(windows)]
+      protocol_cookie_read_lock: tokio::sync::Mutex::new(()),
       windows_protocol_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(any(desktop, target_os = "android"))]
       cue_login_state: std::sync::Mutex::new(PendingCueLoginState::default()),
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
       dot_oauth_pending: std::sync::Mutex::new(None),
+      gemini_browser_pending: std::sync::Mutex::new(None),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
       group_cue_watchers: std::sync::Mutex::new(HashMap::new()),
+      group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
       dot_followup_watchers: std::sync::Mutex::new(HashMap::new()),
       group_webview_interactions: std::sync::Mutex::new(HashMap::new()),
       remote_tool_waiters: std::sync::Mutex::new(HashMap::new()),
@@ -1039,6 +1312,8 @@ impl SessionManager {
       #[cfg(desktop)]
       im_channels,
       self_hosted_rt,
+      group_stop_versions: std::sync::Mutex::new(HashMap::new()),
+      in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         storage: loaded.storage,
         app_data_dir,
@@ -1055,7 +1330,6 @@ impl SessionManager {
         cookie_checked_at: HashMap::new(),
         #[cfg(desktop)]
         in_flight_group_members: HashMap::new(),
-        in_flight_protocol_muse: HashMap::new(),
         recent_muse_activity_ms: HashMap::new(),
         group_context_synced: HashMap::new(),
         group_member_context_ids: HashMap::new(),
@@ -1071,6 +1345,7 @@ impl SessionManager {
         hark_browser_waiting_uuid: None,
         dot_browser_waiting_uuid: None,
         dot_oauth_authorize_url: None,
+        gemini_browser_waiting_uuid: None,
         xiaodou_pending_clear: HashSet::new(),
         xiaodou_sms_pre_cookies: HashMap::new(),
         notice: loaded.startup_notice,
@@ -1080,8 +1355,16 @@ impl SessionManager {
         desktop_top_offset: DESKTOP_WEBVIEW_TOP_OFFSET,
         desktop_right_inset: 0.0,
         desktop_bottom_inset: 0.0,
-        desktop_css_zoom_x: 1.0,
-        desktop_css_zoom_y: 1.0,
+        desktop_css_zoom_x: (initial_ui_zoom as f64) / 100.0,
+        desktop_css_zoom_y: (initial_ui_zoom as f64) / 100.0,
+        #[cfg(desktop)]
+        desktop_extra_webviews: Vec::new(),
+        #[cfg(desktop)]
+        desktop_extra_blocked: false,
+        #[cfg(desktop)]
+        desktop_layout_cache: std::sync::Mutex::new(HashMap::new()),
+        #[cfg(desktop)]
+        desktop_extra_zoom_cache: std::sync::Mutex::new(HashMap::new()),
         global_shortcut_active: false,
         global_shortcut_error: None,
         active_group_id: None,
@@ -1096,6 +1379,48 @@ impl SessionManager {
     }
   }
 
+  pub(super) fn group_stop_version(&self, group_id: &str) -> u64 {
+    self
+      .group_stop_versions
+      .lock()
+      .unwrap_or_else(|e| e.into_inner())
+      .get(group_id)
+      .copied()
+      .unwrap_or(0)
+  }
+
+  pub(super) fn bump_group_stop_version(&self, group_id: &str) -> u64 {
+    let mut map = self
+      .group_stop_versions
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let next = map.get(group_id).copied().unwrap_or(0).saturating_add(1);
+    map.insert(group_id.to_string(), next);
+    next
+  }
+
+  pub(crate) async fn acquire_account_protocol_channel(
+    &self,
+    key: &AccountKey,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if key.provider_id.is_external() {
+      return None;
+    }
+    let lock = {
+      let mut locked = self.inner.lock().await;
+      Arc::clone(locked.group_member_locks.entry(base_account_key(key)).or_default())
+    };
+    Some(lock.lock_owned().await)
+  }
+
+  #[allow(dead_code)]
+  pub(crate) async fn lock_muse_turn(
+    &self,
+    key: &AccountKey,
+  ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    self.acquire_account_protocol_channel(key).await
+  }
+
   async fn send_muse_protocol_with_tracking(
     &self,
     key: &AccountKey,
@@ -1107,12 +1432,9 @@ impl SessionManager {
     checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
   ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
     let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
     {
       let mut locked = self.inner.lock().await;
-      *locked
-        .in_flight_protocol_muse
-        .entry(base_key.clone())
-        .or_insert(0) += 1;
       locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
     let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
@@ -1120,7 +1442,7 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+    let res = Box::pin(crate::protocol_muse::send_and_stream_reply_with_auto_approve(
       proxy_url,
       cookie_header,
       prompt,
@@ -1128,15 +1450,150 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    )
+    ))
     .await;
+    drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
-    if let Some(cnt) = locked.in_flight_protocol_muse.get_mut(&base_key) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        locked.in_flight_protocol_muse.remove(&base_key);
-      }
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn send_muse_side_chat_with_tracking(
+    &self,
+    key: &AccountKey,
+    title: &str,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    prompt: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
+    {
+      let mut locked = self.inner.lock().await;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
     }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = Box::pin(crate::protocol_muse::send_side_chat_stream_reply(
+      &key.uuid,
+      title,
+      proxy_url,
+      cookie_header,
+      prompt,
+      attachments,
+      progress_tx,
+      Some(&muse_auto),
+      checkpoint,
+    ))
+    .await;
+    drop(_in_flight_guard);
+    let mut locked = self.inner.lock().await;
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn send_muse_group_protocol_with_tracking(
+    &self,
+    key: &AccountKey,
+    group_title: &str,
+    bound_thread_url: Option<&str>,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    prompt: &str,
+    attachments: &[crate::protocol_client::DirectUploadAttachment],
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
+    {
+      let mut locked = self.inner.lock().await;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+    }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = Box::pin(crate::protocol_muse::send_group_session_stream_reply(
+      &key.uuid,
+      group_title,
+      bound_thread_url,
+      proxy_url,
+      cookie_header,
+      prompt,
+      attachments,
+      progress_tx,
+      Some(&muse_auto),
+      checkpoint,
+    ))
+    .await;
+    drop(_in_flight_guard);
+    let mut locked = self.inner.lock().await;
+    let now = now_ms();
+    locked.recent_muse_activity_ms.insert(base_key, now);
+    locked
+      .recent_muse_activity_ms
+      .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
+    res
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn resolve_muse_approval_with_tracking(
+    &self,
+    key: &AccountKey,
+    proxy_url: Option<&Url>,
+    cookie_header: &str,
+    session_id: Option<&str>,
+    approval_id: &str,
+    decision: &str,
+    expected_message_revision: Option<i64>,
+    allow_always_scope: Option<&str>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    allow_inline_auto: bool,
+  ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
+    let base_key = base_account_key(key);
+    let _in_flight_guard = MuseInFlightGuard::enter(&self.in_flight_protocol_muse, base_key.clone());
+    {
+      let mut locked = self.inner.lock().await;
+      locked.recent_muse_activity_ms.insert(base_key.clone(), now_ms());
+    }
+    let muse_auto = crate::protocol_muse::MuseInlineAutoApprove {
+      enabled: &self.auto_approve,
+      max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
+      pick_decision: &pick_muse_auto_approve_decision,
+    };
+    let res = Box::pin(crate::protocol_muse::resolve_approval_and_resume_in_session_with_auto_approve(
+      proxy_url,
+      cookie_header,
+      session_id,
+      approval_id,
+      decision,
+      expected_message_revision,
+      allow_always_scope,
+      None,
+      progress_tx,
+      allow_inline_auto.then_some(&muse_auto),
+    ))
+    .await;
+    drop(_in_flight_guard);
+    let mut locked = self.inner.lock().await;
     let now = now_ms();
     locked.recent_muse_activity_ms.insert(base_key, now);
     locked
@@ -1148,23 +1605,44 @@ impl SessionManager {
   fn start_webview_auto_approve_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
-      let mut triggered_waiting: HashSet<(String, String)> = HashSet::new();
+      let triggered_waiting: Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+      let msg_auto_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
       loop {
         if !mgr.auto_approve.load(Ordering::SeqCst) {
-          triggered_waiting.clear();
-          tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+          if let Ok(mut g) = triggered_waiting.lock() {
+            g.clear();
+          }
+          if let Ok(mut c) = msg_auto_counts.lock() {
+            c.clear();
+          }
+          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
           continue;
         }
-        if triggered_waiting.len() > 256 {
-          triggered_waiting.clear();
+        if let Ok(mut g) = triggered_waiting.lock() {
+          g.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(120));
+          if g.len() > 256 {
+            g.clear();
+          }
+        }
+        if let Ok(mut c) = msg_auto_counts.lock() {
+          if c.len() > 256 {
+            c.clear();
+          }
         }
         let now = now_ms();
-        let (targets, pending_group_approvals, pending_direct_approvals) = {
+        let (targets, pending_group_approvals, pending_direct_approvals, resolving_muse_accounts) = {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
-          let mut group_ap: Vec<(String, String, String)> = Vec::new();
-          let mut direct_ap: Vec<(ProviderId, String, String, String)> = Vec::new();
+          let mut group_ap: Vec<(String, String, String, String)> = Vec::new();
+          let mut direct_ap: Vec<(ProviderId, String, String, String, String)> = Vec::new();
+          let mut resolving_muse: HashSet<AccountKey> = mgr
+            .in_flight_protocol_muse
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
 
           let mut push_muse_target = |key: &AccountKey, require_webview: bool| {
             let base = base_account_key(key);
@@ -1202,14 +1680,29 @@ impl SessionManager {
           for k in locked.in_flight_group_members.keys() {
             push_muse_target(k, true);
           }
-          for k in locked.in_flight_protocol_muse.keys() {
-            push_muse_target(k, false);
-          }
           for (k, ts) in &locked.recent_muse_activity_ms {
             if now.saturating_sub(*ts) <= 300_000 {
               push_muse_target(k, false);
             }
           }
+          let can_trigger_msg = |mid: &str, aid: &str| -> bool {
+            let mut trig = triggered_waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cnts = msg_auto_counts.lock().unwrap_or_else(|e| e.into_inner());
+            let used = cnts.get(mid).copied().unwrap_or(0);
+            if used >= MAX_PROTOCOL_AUTO_APPROVALS {
+              return false;
+            }
+            let key = (mid.to_string(), aid.to_string());
+            if trig
+              .get(&key)
+              .is_some_and(|ts| ts.elapsed() < std::time::Duration::from_secs(25))
+            {
+              return false;
+            }
+            trig.insert(key, std::time::Instant::now());
+            cnts.insert(mid.to_string(), used + 1);
+            true
+          };
           for g in &locked.store.group_chats {
             for m in &g.messages {
               if m.status != GroupReplyStatus::WaitingApproval {
@@ -1218,13 +1711,17 @@ impl SessionManager {
               let (Some(sender_key), Some(ap)) = (m.sender.as_ref(), m.pending_approval.as_ref()) else {
                 continue;
               };
-              if sender_key.provider_id.is_muse() {
-                push_muse_target(sender_key, false);
+              let ap_prov = ap.provider.trim();
+              if ap_prov != "muse" && ap_prov != "hark" {
+                continue;
+              }
+              if sender_key.provider_id.is_muse() && ap_prov == "muse" {
+                resolving_muse.insert(base_account_key(sender_key));
               }
               if sender_key.provider_id.is_muse() || sender_key.provider_id.is_hark() {
                 if let Some(decision) = pick_protocol_auto_approve_decision(&sender_key.provider_id, ap) {
-                  if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
-                    group_ap.push((g.id.clone(), m.id.clone(), decision));
+                  if can_trigger_msg(&m.id, &ap.approval_id) {
+                    group_ap.push((g.id.clone(), m.id.clone(), ap.approval_id.clone(), decision));
                   }
                 }
               }
@@ -1239,44 +1736,66 @@ impl SessionManager {
               let Some(ap) = m.pending_approval.as_ref() else {
                 continue;
               };
+              let ap_prov = ap.provider.trim();
+              if ap_prov != "muse" && ap_prov != "hark" {
+                continue;
+              }
               let k = AccountKey {
                 provider_id: pid.clone(),
                 uuid: c.account_uuid.clone(),
               };
-              if pid.is_muse() {
-                push_muse_target(&k, false);
+              if pid.is_muse() && ap_prov == "muse" {
+                resolving_muse.insert(base_account_key(&k));
               }
               if pid.is_muse() || pid.is_hark() {
                 if let Some(decision) = pick_protocol_auto_approve_decision(&pid, ap) {
-                  if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
-                    direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), decision));
+                  if can_trigger_msg(&m.id, &ap.approval_id) {
+                    direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), ap.approval_id.clone(), decision));
                   }
                 }
               }
             }
           }
-          (out, group_ap, direct_ap)
+          (out, group_ap, direct_ap, resolving_muse)
         };
 
-        for (gid, mid, decision) in pending_group_approvals {
+        for (gid, mid, aid, decision) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
           let app_g = app.clone();
+          let trig_g = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
-            let _ = mgr_g
-              .resolve_group_approval(&app_g, gid, mid, decision, None)
-              .await;
+            if mgr_g
+              .resolve_group_approval(&app_g, gid, mid.clone(), decision, None)
+              .await
+              .is_err()
+            {
+              if let Ok(mut trig) = trig_g.lock() {
+                trig.remove(&(mid, aid));
+              }
+            }
           });
         }
-        for (pid, uuid, mid, decision) in pending_direct_approvals {
+        for (pid, uuid, mid, aid, decision) in pending_direct_approvals {
           let mgr_d = Arc::clone(&mgr);
           let app_d = app.clone();
+          let trig_d = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
-            let _ = mgr_d
+            if mgr_d
               .resolve_direct_approval(&app_d, pid.as_str(), &uuid, &mid, &decision)
-              .await;
+              .await
+              .is_err()
+            {
+              if let Ok(mut trig) = trig_d.lock() {
+                trig.remove(&(mid, aid));
+              }
+            }
           });
         }
 
+        let targets: Vec<(AccountKey, Option<Url>)> = targets
+          .into_iter()
+          .filter(|(k, _)| !resolving_muse_accounts.contains(k))
+          .collect();
         if targets.is_empty() {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
@@ -1313,6 +1832,7 @@ impl SessionManager {
   }
 })()"#;
     tauri::async_runtime::spawn(async move {
+      let mut tick_idx: u64 = 0;
       loop {
         let notify_enabled = {
           let locked = mgr.inner.lock().await;
@@ -1325,13 +1845,24 @@ impl SessionManager {
         }
 
         let targets: Vec<(AccountKey, String, String, String)> = {
+          let now = now_ms();
+          let slow_tick = tick_idx % 6 == 0;
           let locked = mgr.inner.lock().await;
           let mut out = Vec::new();
           for (key, entry) in &locked.warm_pool {
-            if !entry.paint_ready {
+            if !entry.paint_ready || entry.suspended.load(Ordering::SeqCst) {
               continue;
             }
             if locked.in_flight_group_members.keys().any(|k| base_account_key(k) == *key) {
+              continue;
+            }
+            let is_visible = locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|s| &s.account_key == key)
+              || (!locked.desktop_extra_blocked
+                && locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key));
+            if !is_visible && now.saturating_sub(entry.last_used_ms) > 5 * 60_000 && !slow_tick {
               continue;
             }
             let Some(acc) = locked
@@ -1391,6 +1922,7 @@ impl SessionManager {
           }
         }
 
+        tick_idx = tick_idx.wrapping_add(1);
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
       }
     });
@@ -1414,7 +1946,8 @@ impl SessionManager {
     if self.ui_english.load(Ordering::Relaxed) { english } else { chinese }
   }
 
-  fn format_notification_preview(content: &str, has_media: bool, english: bool) -> String {
+  #[cfg_attr(not(has_local_extensions), allow(dead_code))]
+  pub(crate) fn format_notification_preview(content: &str, has_media: bool, english: bool) -> String {
     let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim();
     if trimmed.is_empty() {
@@ -1442,7 +1975,7 @@ impl SessionManager {
       .and_then(|mut map| map.remove(&id))
   }
 
-  fn mark_store_dirty(&self) {
+  pub(crate) fn mark_store_dirty(&self) {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
   }
 
@@ -1459,7 +1992,7 @@ impl SessionManager {
   }
 
   #[allow(clippy::too_many_arguments)]
-  async fn notify_ai_reply(
+  pub(crate) async fn notify_ai_reply(
     &self,
     app: &AppHandle,
     kind: &str,
@@ -1588,6 +2121,9 @@ impl SessionManager {
   }
 
   async fn check_and_alert_account_health(&self, app: &AppHandle, key: &AccountKey) {
+    if key.provider_id.is_custom() {
+      return;
+    }
     let acc_opt = {
       let locked = self.inner.lock().await;
       locked
@@ -1794,7 +2330,7 @@ impl SessionManager {
     .map_err(|e| format!("应用全局快捷键中断: {e}"))?
   }
 
-  fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
+  pub(crate) fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
       Some(slot) => (None, Some(slot.account_key.clone())),
@@ -1834,7 +2370,11 @@ impl SessionManager {
       })
       .collect::<Vec<_>>();
 
+    static SNAPSHOT_STATE_VERSION: std::sync::atomic::AtomicU64 =
+      std::sync::atomic::AtomicU64::new(1);
+
     ManagerSnapshot {
+      state_version: SNAPSHOT_STATE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
       platform: current_platform_name(),
       providers,
       accounts: locked.store.accounts.clone(),
@@ -1861,7 +2401,9 @@ impl SessionManager {
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
       dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
       dot_oauth_authorize_url: locked.dot_oauth_authorize_url.clone(),
+      gemini_browser_waiting_uuid: locked.gemini_browser_waiting_uuid.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
+      official_server_url: crate::self_hosted_sync::official_server_url(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
       custom_providers: locked.store.custom_providers.clone(),
       prompt_templates: locked.store.prompt_templates.clone(),
@@ -1869,7 +2411,20 @@ impl SessionManager {
       self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
       local_device_id: locked.store.settings.webdav.sync_device_id.clone(),
       local_device_name: crate::self_hosted_sync::default_device_name(),
-      remote_hosts: locked.remote_hosts.values().cloned().collect(),
+      remote_control_sync_allowed: crate::extensions::is_remote_control_sync_allowed(
+        &locked.store.settings.webdav.url,
+      ),
+      cloud_account: locked
+        .store
+        .cloud_account
+        .to_snapshot(crate::self_hosted_sync::official_server_url().as_deref()),
+      remote_hosts: if crate::extensions::is_remote_control_sync_allowed(
+        &locked.store.settings.webdav.url,
+      ) {
+        locked.remote_hosts.values().cloned().collect()
+      } else {
+        Vec::new()
+      },
     }
   }
 
@@ -2002,7 +2557,7 @@ impl SessionManager {
     Ok(None)
   }
 
-  fn resolve_account_effective_proxy(
+  pub(crate) fn resolve_account_effective_proxy(
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
@@ -2030,6 +2585,9 @@ impl SessionManager {
         )?;
         return Ok(Some(local_url));
       }
+      if let Some(err) = crate::singbox_sidecar::last_sync_error() {
+        return Err(format!("代理池内核未就绪，已阻止直连（{err}）"));
+      }
       return Err("绑定的代理池或指定节点不可用，已阻止直连".to_string());
     }
     let resolved_single = platform::resolve_proxy_url_template_with_session(
@@ -2046,9 +2604,16 @@ impl SessionManager {
       && store.settings.relay_proxy.enabled
     {
       if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
-        return Ok(Some(chained));
+        let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
+          &account.uuid,
+          "__relay_chain__",
+          vec![chained],
+          Some(0),
+          false,
+        )?;
+        return Ok(Some(local_url));
       }
-      #[cfg(desktop)]
+      #[cfg(any(desktop, mobile))]
       if crate::singbox_sidecar::resolve_relay_outbound(
         &store.settings.relay_proxy,
         &store.proxy_pools,
@@ -2164,7 +2729,28 @@ impl SessionManager {
     Ok(out)
   }
 
-  async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
+  fn sync_chained_account_routes(store: &AccountsStoreFile) {
+    for acc in &store.accounts {
+      if acc.proxy_pool_id.is_none() && acc.proxy_via_relay {
+        let urls: Vec<Url> = if store.settings.relay_proxy.enabled {
+          crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid)
+            .into_iter()
+            .collect()
+        } else {
+          Vec::new()
+        };
+        crate::proxy_bridge::update_account_pool_route_if_present(
+          &acc.uuid,
+          "__relay_chain__",
+          urls,
+          Some(0),
+          false,
+        );
+      }
+    }
+  }
+
+  pub(crate) async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
       let (pools, relay_proxy, accounts) = {
@@ -2183,28 +2769,32 @@ impl SessionManager {
       for pool in &pools {
         Self::sync_bound_pool_routes(&store_snapshot, &pool.id);
       }
+      Self::sync_chained_account_routes(&store_snapshot);
     }
     #[cfg(mobile)]
     {
       let _ = app;
       static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
       let _sync_guard = SYNC_LOCK.lock().await;
-      let (pools, enable_ipv6) = {
+      let (pools, relay_proxy, accounts) = {
         let locked = self.inner.lock().await;
         (
           locked.store.proxy_pools.clone(),
-          locked.store.settings.relay_proxy.enable_ipv6,
+          locked.store.settings.relay_proxy.clone(),
+          locked.store.accounts.clone(),
         )
       };
-      let result = crate::singbox_sidecar::sync_runtime(&pools, enable_ipv6).await;
+      let result = crate::singbox_sidecar::sync_runtime(&pools, &relay_proxy, &accounts).await;
       let locked = self.inner.lock().await;
       for pool in &locked.store.proxy_pools {
         Self::sync_bound_pool_routes(&locked.store, &pool.id);
       }
+      Self::sync_chained_account_routes(&locked.store);
       for account in &locked.store.accounts {
         if account.proxy_pool_id.as_ref().is_none_or(|pool_id| {
           !locked.store.proxy_pools.iter().any(|pool| &pool.id == pool_id)
-        }) {
+        }) && !account.proxy_via_relay
+        {
           crate::proxy_bridge::update_account_pool_route_if_present(
             &account.uuid, "", Vec::new(), None, false,
           );
@@ -2215,7 +2805,7 @@ impl SessionManager {
     Ok(())
   }
 
-  fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
+  pub(crate) fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
     let _ = app.emit("manager-state-changed", snap);
   }
 
@@ -2319,6 +2909,19 @@ impl SessionManager {
 
     #[cfg(mobile)]
     {
+      let fallback_dev_id = {
+        let mut locked = self.inner.lock().await;
+        locked.store.settings.webdav.ensure_device_id()
+      };
+      let (stable_id, _) =
+        crate::self_hosted_sync::resolve_stable_device_identity(app, &fallback_dev_id).await;
+      {
+        let mut locked = self.inner.lock().await;
+        if locked.store.settings.webdav.sync_device_id != stable_id {
+          locked.store.settings.webdav.sync_device_id = stable_id;
+          locked.persist_or_notify(MessageWrites::Unchanged);
+        }
+      }
       if let Err(err) = self.sync_singbox_runtime(app).await {
         self.inner.lock().await.notice = Some(err);
       }
@@ -2342,6 +2945,7 @@ impl SessionManager {
     }
 
     self.start_webview_auto_approve_watcher(app.clone());
+    crate::extensions::start_pro_background_services(app.clone(), Arc::clone(self)).await;
     self.retry_pending_cleanups(app).await;
     {
       let webdav_cfg = {
@@ -2437,6 +3041,19 @@ impl SessionManager {
           .await;
       }
     });
+
+    {
+      let mgr_gemini = Arc::clone(self);
+      let app_gemini = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(540));
+        interval.tick().await;
+        loop {
+          interval.tick().await;
+          mgr_gemini.run_gemini_keepalive_tick(&app_gemini).await;
+        }
+      });
+    }
 
     #[cfg(desktop)]
     {
@@ -2555,11 +3172,15 @@ impl SessionManager {
     entry.probe_notify.notify_one();
     if let Some(popup_label) = entry.popup_label {
       if let Some(popup_win) = app.get_webview_window(&popup_label) {
+        #[cfg(target_os = "macos")]
+        platform::detach_macos_popup_navigation_delegate(&popup_win);
         let _ = popup_win.close();
       }
     }
     if let Some(wv) = app.get_webview(&entry.webview_label) {
       let _ = wv.hide();
+      #[cfg(target_os = "macos")]
+      platform::detach_macos_navigation_delegate(&wv);
       let _ = wv.close();
     }
   }
@@ -2700,6 +3321,7 @@ impl SessionManager {
         .filter(|(k, _)| {
           Some(*k) != protect
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+            && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
             && !needs_auth_members.contains(*k)
         })
@@ -2737,6 +3359,7 @@ impl SessionManager {
           .filter(|(k, entry)| {
             entry.paint_ready
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+              && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
           })
@@ -2784,6 +3407,7 @@ impl SessionManager {
               && entry.last_used_ms > 0
               && now.saturating_sub(entry.last_used_ms) >= idle_ms
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+              && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
               && !needs_auth_members.contains(*k)
           })
@@ -2812,6 +3436,96 @@ impl SessionManager {
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
     }
+
+    #[cfg(windows)]
+    {
+      let suspend_candidates: Vec<(AccountKey, String, u64, Arc<AtomicBool>)> = {
+        let locked = self.inner.lock().await;
+        let needs_auth_members = Self::group_needs_auth_members(&locked);
+        locked
+          .warm_pool
+          .iter()
+          .filter(|(k, entry)| {
+            !entry.suspended.load(Ordering::SeqCst)
+              && entry.paint_ready
+              && entry.popup_label.is_none()
+              && entry.last_used_ms > 0
+              && now.saturating_sub(entry.last_used_ms) >= 180_000
+              && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+              && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
+              && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+              && !needs_auth_members.contains(*k)
+          })
+          .map(|(k, entry)| {
+            (
+              k.clone(),
+              entry.webview_label.clone(),
+              entry.view_instance_id,
+              Arc::clone(&entry.suspended),
+            )
+          })
+          .collect()
+      };
+
+      let busy_check_js = r#"(() => {
+  try {
+    const busy = Boolean(
+      (window.__maamWebReplyTracker && window.__maamWebReplyTracker.pending) ||
+      (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0)
+    );
+    return JSON.stringify({ busy });
+  } catch (_) {
+    return '{"busy":false}';
+  }
+})()"#;
+
+      for (key, wv_label, vid, suspended_flag) in suspend_candidates {
+        let Some(wv) = app.get_webview(&wv_label) else {
+          continue;
+        };
+        if let Some(val) = Self::eval_json_callback(&wv, busy_check_js).await {
+          if val.get("busy").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+          }
+        }
+        let still_idle = {
+          let locked = self.inner.lock().await;
+          locked.warm_pool.get(&key).is_some_and(|entry| {
+            entry.view_instance_id == vid
+              && !entry.suspended.load(Ordering::SeqCst)
+              && entry.popup_label.is_none()
+              && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(&key)
+              && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == &key)
+              && locked.in_flight_group_members.get(&key).copied().unwrap_or(0) == 0
+          })
+        };
+        if !still_idle {
+          continue;
+        }
+        {
+          let locked = self.inner.lock().await;
+          locked.invalidate_webview_layout_cache(&wv.label());
+        }
+        let _ = wv.hide();
+        if platform::try_suspend_windows_webview(&wv).await {
+          let switched_back = {
+            let locked = self.inner.lock().await;
+            !locked.warm_pool.get(&key).is_some_and(|entry| {
+              entry.view_instance_id == vid
+                && entry.popup_label.is_none()
+                && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(&key)
+                && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == &key)
+                && locked.in_flight_group_members.get(&key).copied().unwrap_or(0) == 0
+            })
+          };
+          if switched_back {
+            platform::resume_windows_webview(&wv);
+          } else {
+            suspended_flag.store(true, Ordering::SeqCst);
+          }
+        }
+      }
+    }
   }
 
   async fn hide_foreground_slot(&self, app: &AppHandle, next_seq: u64, locked: &mut InnerState) {
@@ -2820,13 +3534,20 @@ impl SessionManager {
       #[cfg(desktop)]
       {
         let _ = next_seq;
+        let mut hide_label: Option<String> = None;
         if let Some(entry) = locked.warm_pool.get_mut(&old_slot.account_key) {
           if let Some(popup_label) = entry.popup_label.take() {
             if let Some(popup_win) = app.get_webview_window(&popup_label) {
+              #[cfg(target_os = "macos")]
+              platform::detach_macos_popup_navigation_delegate(&popup_win);
               let _ = popup_win.close();
             }
           }
-          if let Some(wv) = app.get_webview(&entry.webview_label) {
+          hide_label = Some(entry.webview_label.clone());
+        }
+        if let Some(label) = hide_label {
+          locked.invalidate_webview_layout_cache(&label);
+          if let Some(wv) = app.get_webview(&label) {
             let _ = wv.hide();
           }
         }
@@ -2889,6 +3610,53 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub(super) fn is_view_visible_for_popup(
+    active_view_id: &AtomicU64,
+    visible_extra_view_ids: &std::sync::Mutex<HashSet<u64>>,
+    view_instance_id: u64,
+  ) -> bool {
+    active_view_id.load(Ordering::SeqCst) == view_instance_id
+      || visible_extra_view_ids
+        .lock()
+        .map(|set| set.contains(&view_instance_id))
+        .unwrap_or(false)
+  }
+
+  #[cfg(desktop)]
+  fn sync_visible_extra_view_ids(&self, locked: &InnerState) {
+    let mut set = self.visible_extra_view_ids.lock().unwrap();
+    set.clear();
+    if !locked.desktop_extra_blocked {
+      for (key, ..) in &locked.desktop_extra_webviews {
+        if let Some(entry) = locked.warm_pool.get(key) {
+          set.insert(entry.view_instance_id);
+        }
+      }
+    }
+  }
+
+  #[cfg(desktop)]
+  fn resume_warm_entry_if_needed(
+    app: &AppHandle,
+    entry: &WarmDesktopEntry,
+    auto_approve: bool,
+  ) {
+    if !entry.suspended.swap(false, Ordering::SeqCst) {
+      return;
+    }
+    if let Some(wv) = app.get_webview(&entry.webview_label) {
+      #[cfg(windows)]
+      platform::resume_windows_webview(&wv);
+      let sync_js = format!(
+        "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        if auto_approve { "true" } else { "false" }
+      );
+      let _ = wv.eval(&sync_js);
+    }
+    entry.probe_notify.notify_one();
+  }
+
+  #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
     let Some(main_win) = app.get_window("main") else {
       return;
@@ -2910,8 +3678,8 @@ impl SessionManager {
       (phys_size.height as f64) / scale,
     );
 
-    let zoom_x = locked.desktop_css_zoom_x.clamp(0.5, 3.0);
-    let zoom_y = locked.desktop_css_zoom_y.clamp(0.5, 3.0);
+    let zoom_x = locked.desktop_css_zoom_x.clamp(0.7, 1.6);
+    let zoom_y = locked.desktop_css_zoom_y.clamp(0.7, 1.6);
     let left_pane_w = (locked.desktop_left_pane_width * zoom_x).clamp(0.0, (win_w - 240.0).max(0.0));
     let top_offset_w = (locked.desktop_top_offset * zoom_y).clamp(0.0, (win_h - 120.0).max(0.0));
     let left_phys = ((left_pane_w * scale).round().max(0.0) as u32).min(phys_size.width);
@@ -2921,7 +3689,8 @@ impl SessionManager {
     let bottom_inset_phys = ((locked.desktop_bottom_inset * zoom_y * scale).round().max(0.0) as u32)
       .min(phys_size.height.saturating_sub(top_phys));
     let drawer_w = DESKTOP_RIGHT_DRAWER_WIDTH * zoom_x;
-    let drawer_open = locked.desktop_drawer_open && (win_w - left_pane_w) >= 620.0;
+    let right_inset_logical = locked.desktop_right_inset * zoom_x;
+    let drawer_open = locked.desktop_drawer_open && (win_w - left_pane_w - right_inset_logical) >= 605.0;
     let drawer_phys = if drawer_open {
       ((drawer_w * scale).round().max(0.0) as u32)
         .min(phys_size.width.saturating_sub(left_phys).saturating_sub(right_inset_phys))
@@ -2985,43 +3754,84 @@ impl SessionManager {
       && right_phys > 1
       && wv_height_phys > 1;
 
-    if let Some(mgr_wv) = app.get_webview("manager") {
-      let _ = mgr_wv.set_bounds(tauri::Rect {
-        position: tauri::PhysicalPosition::new(0, 0).into(),
-        size: tauri::PhysicalSize::new(phys_size.width, phys_size.height).into(),
-      });
+    let base_zoom = (normalize_ui_zoom_percent(locked.store.settings.ui_zoom_percent) as f64) / 100.0;
+    let mut extra_rects: HashMap<AccountKey, (i32, i32, u32, u32, Option<f64>)> = HashMap::new();
+    if !locked.desktop_extra_blocked {
+      for (key, lx, ly, lw, lh, extra_zoom) in &locked.desktop_extra_webviews {
+        if !lw.is_finite() || !lh.is_finite() || !lx.is_finite() || !ly.is_finite() {
+          continue;
+        }
+        let px = ((*lx * zoom_x) * scale).round().max(0.0) as u32;
+        let py = ((*ly * zoom_y) * scale).round().max(0.0) as u32;
+        if px >= phys_size.width || py >= phys_size.height {
+          continue;
+        }
+        let pw = (((*lw * zoom_x) * scale).round().max(0.0) as u32)
+          .min(phys_size.width.saturating_sub(px));
+        let ph = (((*lh * zoom_y) * scale).round().max(0.0) as u32)
+          .min(phys_size.height.saturating_sub(py));
+        if pw > 1 && ph > 1 {
+          extra_rects.insert(key.clone(), (px as i32, py as i32, pw, ph, *extra_zoom));
+        }
+      }
     }
 
+    if let Some(mgr_wv) = app.get_webview("manager") {
+      if locked.should_apply_webview_bounds("manager", (0, 0, phys_size.width, phys_size.height)) {
+        let _ = mgr_wv.set_bounds(tauri::Rect {
+          position: tauri::PhysicalPosition::new(0, 0).into(),
+          size: tauri::PhysicalSize::new(phys_size.width, phys_size.height).into(),
+        });
+      }
+    }
+
+    let auto_approve = locked.store.settings.auto_approve;
     for entry in locked.warm_pool.values() {
       let keep_visible = Some(&entry.webview_label) == active_committed_label.as_ref()
-        || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref());
+        || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref())
+        || extra_rects.contains_key(&entry.account_key);
       let keep_group_behind =
         group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key);
       let keep_group_offscreen_win = !keep_visible
         && group_work_offscreen_win
         && locked.in_flight_group_members.contains_key(&entry.account_key);
       if keep_group_behind {
-        if let Some(wv) = app.get_webview(&entry.webview_label) {
-          let _ = wv.set_bounds(tauri::Rect {
-            position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-            size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
-          });
-          let _ = wv.show();
+        Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+        let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
+        if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
+          if let Some(wv) = app.get_webview(&entry.webview_label) {
+            let _ = wv.set_bounds(tauri::Rect {
+              position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
+              size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
+            });
+            let _ = wv.show();
+          }
         }
       } else if keep_group_offscreen_win {
-        if let Some(wv) = app.get_webview(&entry.webview_label) {
-          let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
-          let park_w = right_phys.max(800);
-          let park_h = wv_height_phys.max(600);
-          let _ = wv.set_bounds(tauri::Rect {
-            position: tauri::PhysicalPosition::new(offscreen_x, top_phys as i32).into(),
-            size: tauri::PhysicalSize::new(park_w, park_h).into(),
-          });
-          let _ = wv.show();
+        Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+        let offscreen_x = (phys_size.width.max(3000) + 1200) as i32;
+        let park_w = right_phys.max(800);
+        let park_h = wv_height_phys.max(600);
+        let rect = (offscreen_x, top_phys as i32, park_w, park_h);
+        if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
+          if let Some(wv) = app.get_webview(&entry.webview_label) {
+            let _ = wv.set_bounds(tauri::Rect {
+              position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
+              size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
+            });
+            let _ = wv.show();
+          }
         }
       } else if !keep_visible {
-        if let Some(wv) = app.get_webview(&entry.webview_label) {
-          let _ = wv.hide();
+        if locked.take_reset_extra_zoom(&entry.webview_label, base_zoom) {
+          if let Some(wv) = app.get_webview(&entry.webview_label) {
+            let _ = wv.set_zoom(base_zoom);
+          }
+        }
+        if locked.should_hide_webview(&entry.webview_label) {
+          if let Some(wv) = app.get_webview(&entry.webview_label) {
+            let _ = wv.hide();
+          }
         }
       }
     }
@@ -3033,47 +3843,134 @@ impl SessionManager {
       }
     }
 
+    let has_active_committed = active_committed_label.is_some();
     if let Some(active_label) = active_committed_label {
-      if let Some(acc_wv) = app.get_webview(&active_label) {
-        if locked.modal_active || right_phys <= 1 || wv_height_phys <= 1 {
-          let _ = acc_wv.hide();
-          Self::set_right_webview_input_frozen(&acc_wv, locked.modal_active);
-          if locked.modal_active {
-            if let Some(mgr_wv) = app.get_webview("manager") {
-              platform::raise_desktop_webview_to_front(&mgr_wv);
-              let _ = mgr_wv.set_focus();
+      let active_in_extra = locked
+        .active_slot
+        .as_ref()
+        .is_some_and(|s| extra_rects.contains_key(&s.account_key));
+      if !active_in_extra {
+        if let Some(acc_wv) = app.get_webview(&active_label) {
+          if locked.modal_active || right_phys <= 1 || wv_height_phys <= 1 {
+            if locked.should_hide_webview(&active_label) {
+              let _ = acc_wv.hide();
+            }
+            Self::set_right_webview_input_frozen(&acc_wv, locked.modal_active);
+            if locked.modal_active && extra_rects.is_empty() {
+              if let Some(mgr_wv) = app.get_webview("manager") {
+                platform::raise_desktop_webview_to_front(&mgr_wv);
+                let _ = mgr_wv.set_focus();
+              }
+            }
+          } else {
+            if let Some(entry) = locked
+              .active_slot
+              .as_ref()
+              .and_then(|s| locked.warm_pool.get(&s.account_key))
+            {
+              Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+            }
+            if locked.take_reset_extra_zoom(&active_label, base_zoom) {
+              let _ = acc_wv.set_zoom(base_zoom);
+            }
+            let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
+            if locked.should_apply_webview_bounds(&active_label, rect) {
+              let _ = acc_wv.set_bounds(tauri::Rect {
+                position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
+                size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
+              });
+              #[cfg(target_os = "macos")]
+              platform::apply_macos_webview_bottom_corners(&acc_wv, 19.0);
+              let _ = acc_wv.show();
+            }
+            platform::raise_desktop_webview_to_front(&acc_wv);
+            Self::set_right_webview_input_frozen(&acc_wv, false);
+          }
+        }
+      }
+    } else if extra_rects.is_empty() {
+      if let Some(mgr_wv) = app.get_webview("manager") {
+        platform::raise_desktop_webview_to_front(&mgr_wv);
+        #[cfg(target_os = "macos")]
+        {
+          if let Some(loading_label) =
+            active_loading_label.filter(|_| right_phys > 1 && wv_height_phys > 1)
+          {
+            if locked.take_reset_extra_zoom(&loading_label, base_zoom) {
+              if let Some(loading_wv) = app.get_webview(&loading_label) {
+                let _ = loading_wv.set_zoom(base_zoom);
+              }
+            }
+            let rect = (left_phys as i32, top_phys as i32, right_phys, wv_height_phys);
+            if locked.should_apply_webview_bounds(&loading_label, rect) {
+              if let Some(loading_wv) = app.get_webview(&loading_label) {
+                let _ = loading_wv.set_bounds(tauri::Rect {
+                  position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
+                  size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
+                });
+                platform::apply_macos_webview_bottom_corners(&loading_wv, 19.0);
+                let _ = loading_wv.show();
+                platform::raise_desktop_webview_to_front(&mgr_wv);
+              }
             }
           }
-        } else {
-          let _ = acc_wv.set_bounds(tauri::Rect {
-            position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-            size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
-          });
-          #[cfg(target_os = "macos")]
-          platform::apply_macos_webview_bottom_corners(&acc_wv, 19.0);
-          let _ = acc_wv.show();
-          platform::raise_desktop_webview_to_front(&acc_wv);
-          Self::set_right_webview_input_frozen(&acc_wv, false);
         }
       }
-    } else if let Some(mgr_wv) = app.get_webview("manager") {
-      platform::raise_desktop_webview_to_front(&mgr_wv);
-      #[cfg(target_os = "macos")]
-      {
-        if let Some(loading_label) =
-          active_loading_label.filter(|_| right_phys > 1 && wv_height_phys > 1)
-        {
-          if let Some(loading_wv) = app.get_webview(&loading_label) {
-            let _ = loading_wv.set_bounds(tauri::Rect {
-              position: tauri::PhysicalPosition::new(left_phys as i32, top_phys as i32).into(),
-              size: tauri::PhysicalSize::new(right_phys, wv_height_phys).into(),
+    }
+
+    for (key, (px, py, pw, ph, extra_zoom)) in &extra_rects {
+      if let Some(entry) = locked.warm_pool.get(key) {
+        Self::resume_warm_entry_if_needed(app, entry, auto_approve);
+        let rect = (*px, *py, *pw, *ph);
+        let target_zoom = (base_zoom * extra_zoom.unwrap_or(1.0)).clamp(0.4, 2.0);
+        if let Some(wv) = app.get_webview(&entry.webview_label) {
+          if locked.should_apply_extra_zoom(&entry.webview_label, target_zoom, base_zoom) {
+            let _ = wv.set_zoom(target_zoom);
+          }
+          if locked.should_apply_webview_bounds(&entry.webview_label, rect) {
+            let _ = wv.set_bounds(tauri::Rect {
+              position: tauri::PhysicalPosition::new(rect.0, rect.1).into(),
+              size: tauri::PhysicalSize::new(rect.2, rect.3).into(),
             });
-            platform::apply_macos_webview_bottom_corners(&loading_wv, 19.0);
-            let _ = loading_wv.show();
-            platform::raise_desktop_webview_to_front(&mgr_wv);
+            #[cfg(target_os = "macos")]
+            platform::apply_macos_webview_bottom_corners(&wv, 14.0);
+            let _ = wv.show();
+          }
+          platform::raise_desktop_webview_to_front(&wv);
+          Self::set_right_webview_input_frozen(&wv, false);
+        }
+      }
+    }
+    if locked.desktop_extra_blocked {
+      for (key, ..) in &locked.desktop_extra_webviews {
+        if let Some(entry) = locked.warm_pool.get(key) {
+          if locked.take_reset_extra_zoom(&entry.webview_label, base_zoom) {
+            if let Some(wv) = app.get_webview(&entry.webview_label) {
+              let _ = wv.set_zoom(base_zoom);
+            }
+          }
+          if locked.should_hide_webview(&entry.webview_label) {
+            if let Some(wv) = app.get_webview(&entry.webview_label) {
+              let _ = wv.hide();
+            }
           }
         }
       }
+      if extra_rects.is_empty() && (!has_active_committed || locked.modal_active) {
+        if let Some(mgr_wv) = app.get_webview("manager") {
+          platform::raise_desktop_webview_to_front(&mgr_wv);
+          let _ = mgr_wv.set_focus();
+        }
+      }
+    }
+
+    {
+      let mut cache = locked.desktop_layout_cache.lock().unwrap_or_else(|e| e.into_inner());
+      cache.retain(|label, _| {
+        label == "manager" || locked.warm_pool.values().any(|e| e.webview_label == *label)
+      });
+      let mut zcache = locked.desktop_extra_zoom_cache.lock().unwrap_or_else(|e| e.into_inner());
+      zcache.retain(|label, _| locked.warm_pool.values().any(|e| e.webview_label == *label));
     }
   }
 
@@ -3081,6 +3978,251 @@ impl SessionManager {
   pub async fn recompute_desktop_bounds(&self, app: &AppHandle) {
     let locked = self.inner.lock().await;
     Self::apply_desktop_layout_locked(app, &locked);
+  }
+
+  pub(super) async fn run_gemini_keepalive_tick(self: &Arc<Self>, app: &AppHandle) {
+    let targets: Vec<(AccountKey, Option<Url>, PathBuf)> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .filter(|a| {
+          a.provider_id.is_gemini()
+            && a.auth_state == AuthState::Authenticated
+            && !crate::protocol_gemini::is_keepalive_paused(&a.uuid)
+        })
+        .filter_map(|a| {
+          let key = AccountKey {
+            provider_id: a.provider_id.clone(),
+            uuid: a.uuid.clone(),
+          };
+          if locked.store.pending_cleanup.contains(&key) {
+            return None;
+          }
+          let proxy = Self::resolve_account_effective_proxy(&locked.store, a)
+            .ok()
+            .flatten();
+          let pdir = locked.app_data_dir.join("profiles").join(&a.uuid);
+          Some((key, proxy, pdir))
+        })
+        .collect()
+    };
+
+    for (idx, (key, proxy_url, profile_dir)) in targets.into_iter().enumerate() {
+      if idx > 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+      }
+      let Ok(cookie_header) = self.read_protocol_cookie_header_for_key(app, &key).await else {
+        continue;
+      };
+      let outcome = crate::protocol_gemini::keepalive_rotate_once(
+        &profile_dir,
+        &key.uuid,
+        proxy_url.as_ref(),
+        &cookie_header,
+      )
+      .await;
+      if let crate::protocol_gemini::GeminiRotateOutcome::AuthFailed(_) = outcome {
+        self.apply_logged_out_state(app, key, 0).await;
+      }
+    }
+  }
+
+  pub fn start_observability_loop(self: &Arc<Self>) {
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+      loop {
+        mgr.flush_telemetry_tick().await;
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+      }
+    });
+  }
+
+  pub fn trigger_telemetry_flush(self: &Arc<Self>) {
+    if !crate::observability::is_telemetry_enabled() {
+      return;
+    }
+    let mgr = Arc::clone(self);
+    tauri::async_runtime::spawn(async move {
+      mgr.flush_telemetry_tick().await;
+    });
+  }
+
+  async fn flush_telemetry_tick(&self) {
+    if !crate::observability::is_telemetry_enabled() {
+      return;
+    }
+    let Some(official_url) = crate::self_hosted_sync::official_server_url() else {
+      return;
+    };
+    let (token_opt, is_pro, locale) = {
+      let locked = self.inner.lock().await;
+      let acct = &locked.store.cloud_account;
+      let is_official = acct.is_logged_in()
+        && crate::self_hosted_sync::same_server_origin(&official_url, &acct.server_url);
+      let tok = is_official.then(|| acct.access_token.clone());
+      let pro = is_official
+        && acct.plan.eq_ignore_ascii_case("pro")
+        && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
+      let loc = if self.ui_english.load(Ordering::Relaxed) {
+        "en"
+      } else {
+        "zh-CN"
+      };
+      (tok, pro, loc)
+    };
+    let _ = crate::observability::flush_telemetry_once(
+      &official_url,
+      token_opt.as_deref(),
+      is_pro,
+      locale,
+    )
+    .await;
+  }
+
+  async fn build_diagnostic_meta_and_auth(
+    &self,
+  ) -> (serde_json::Value, Option<String>, Option<String>, PathBuf) {
+    let official_url = crate::self_hosted_sync::official_server_url();
+    let locked = self.inner.lock().await;
+    let mut provider_counts: HashMap<String, usize> = HashMap::new();
+    let mut auth_count = 0usize;
+    for acc in &locked.store.accounts {
+      *provider_counts
+        .entry(acc.provider_id.as_str().to_string())
+        .or_insert(0) += 1;
+      if acc.auth_state == AuthState::Authenticated {
+        auth_count += 1;
+      }
+    }
+    let acct = &locked.store.cloud_account;
+    let is_official = acct.is_logged_in()
+      && official_url
+        .as_deref()
+        .is_some_and(|u| crate::self_hosted_sync::same_server_origin(u, &acct.server_url));
+    let official_token = is_official.then(|| acct.access_token.clone());
+    let is_pro = is_official
+      && acct.plan.eq_ignore_ascii_case("pro")
+      && (acct.plan_expires_at_ms == 0 || acct.plan_expires_at_ms > now_ms());
+
+    let meta = serde_json::json!({
+      "appVersion": env!("CARGO_PKG_VERSION"),
+      "platform": crate::observability::normalized_platform_name(),
+      "osInfo": crate::observability::os_info_label(),
+      "accountCount": locked.store.accounts.len(),
+      "authenticatedCount": auth_count,
+      "providerCounts": provider_counts,
+      "groupCount": locked.store.group_chats.len(),
+      "externalAgentCount": locked.store.external_agents.len(),
+      "proxyPoolCount": locked.store.proxy_pools.len(),
+      "relayProxyEnabled": locked.store.settings.relay_proxy.enabled,
+      "enableProtocolTransport": locked.store.settings.enable_protocol_transport,
+      "autoApprove": locked.store.settings.auto_approve,
+      "preventSleep": locked.store.settings.prevent_sleep,
+      "officialAccountLoggedIn": is_official,
+      "isPro": is_pro,
+      "cloudSyncProvider": format!("{:?}", locked.store.settings.webdav.provider),
+      "autoSyncEnabled": locked.store.settings.webdav.auto_sync_enabled,
+      "telemetryEnabled": locked.store.settings.telemetry_enabled,
+    });
+    (meta, official_url, official_token, locked.app_data_dir.clone())
+  }
+
+  pub async fn build_diagnostic_preview(&self) -> crate::observability::DiagnosticPreview {
+    let (meta, official_url, _, _) = self.build_diagnostic_meta_and_auth().await;
+    let (logs_preview, log_lines) = crate::observability::read_sanitized_logs(128 * 1024);
+    let byte_size = logs_preview.len();
+    crate::observability::DiagnosticPreview {
+      report_server_configured: official_url.is_some(),
+      platform: crate::observability::normalized_platform_name().to_string(),
+      app_version: env!("CARGO_PKG_VERSION").to_string(),
+      os_info: crate::observability::os_info_label(),
+      log_lines,
+      byte_size,
+      meta,
+      logs_preview,
+    }
+  }
+
+  pub async fn export_diagnostic_bundle(
+    &self,
+    app: &AppHandle,
+    summary: Option<String>,
+  ) -> Result<crate::observability::DiagnosticSubmitResult, String> {
+    let (meta, _, _, app_data_dir) = self.build_diagnostic_meta_and_auth().await;
+    let clean_summary = crate::observability::sanitize_diagnostic_text(
+      summary.as_deref().unwrap_or("").trim(),
+    );
+    let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
+    let meta_pretty = serde_json::to_string_pretty(&meta).unwrap_or_else(|_| "{}".to_string());
+    let bundle = format!(
+      "=== Diehao Diagnostic Bundle ===\nGeneratedAtMs: {}\nSummary: {}\n\n--- Environment Meta (Sanitized) ---\n{}\n\n--- Logs (Sanitized) ---\n{}\n",
+      now_ms(),
+      if clean_summary.is_empty() { "(none)" } else { &clean_summary },
+      meta_pretty,
+      if logs.is_empty() { "(no logs recorded)" } else { &logs }
+    );
+    let byte_size = bundle.len();
+    let filename = format!("diehao-diag-{}.txt", now_ms() / 1000);
+    #[cfg(desktop)]
+    let configured_dir = self.configured_download_directory();
+    #[cfg(not(desktop))]
+    let configured_dir: Option<PathBuf> = None;
+    let base_dir = configured_dir
+      .or_else(|| app.path().download_dir().ok().filter(|p| p.is_dir()))
+      .unwrap_or_else(|| app_data_dir.clone());
+    let dest = base_dir.join(&filename);
+    let fallback_dest = app_data_dir.join(&filename);
+    let written_path = if std::fs::write(&dest, bundle.as_bytes()).is_ok() {
+      dest
+    } else {
+      std::fs::write(&fallback_dest, bundle.as_bytes())
+        .map_err(|e| format!("写入本地诊断日志失败: {e}"))?;
+      fallback_dest
+    };
+    crate::observability::record_feature("diag.export");
+    let path_str = written_path.to_string_lossy().to_string();
+    Ok(crate::observability::DiagnosticSubmitResult {
+      report_id: None,
+      uploaded: false,
+      saved_local_path: Some(path_str.clone()),
+      log_lines,
+      byte_size,
+      message: format!("已导出脱敏诊断日志：{path_str}"),
+    })
+  }
+
+  pub async fn submit_diagnostic_report(
+    &self,
+    _app: &AppHandle,
+    summary: Option<String>,
+  ) -> Result<crate::observability::DiagnosticSubmitResult, String> {
+    let (meta, official_url, official_token, _) = self.build_diagnostic_meta_and_auth().await;
+    let Some(base_url) = official_url else {
+      return Err("当前安装包未配置官方日志接收服务，请改用「导出本地日志」发给开发者".to_string());
+    };
+    let clean_summary = summary.as_deref().unwrap_or("").trim();
+    let (logs, log_lines) = crate::observability::read_sanitized_logs(256 * 1024);
+    let byte_size = logs.len();
+    let report_id = crate::observability::submit_diagnostic_report_to_server(
+      &base_url,
+      official_token.as_deref(),
+      clean_summary,
+      &meta,
+      &logs,
+    )
+    .await?;
+    crate::observability::record_feature("diag.submit");
+    Ok(crate::observability::DiagnosticSubmitResult {
+      report_id: Some(report_id.clone()),
+      uploaded: true,
+      saved_local_path: None,
+      log_lines,
+      byte_size,
+      message: format!("脱敏日志已上报，工单号：{report_id}"),
+    })
   }
 }
 
